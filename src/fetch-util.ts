@@ -127,6 +127,10 @@ function directDispatcher(timeoutMs: number): Agent {
         agent = new Agent({
             headersTimeout: timeoutMs,
             bodyTimeout: timeoutMs,
+            // Direct requests are short localhost/metadata calls; undici's 4s idle
+            // default is the startup-exit tail, so retire idle sockets fast.
+            keepAliveTimeout: 500,
+            keepAliveMaxTimeout: 500,
             connect: { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) },
         });
         directDispatchers.set(key, agent);

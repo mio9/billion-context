@@ -197,7 +197,7 @@ export const SPAWN_BUDGET_MS = SPAWN_WAIT_MS + SLOW_START_GRACE_MS;
 // finish in seconds; the default stays small because the host's own child
 // budget (~SPAWN_BUDGET_MS) caps the whole bring-up.
 const PREDECESSOR_DRAIN_GRACE_MS = envMillis(process.env, "BILI_PREDECESSOR_DRAIN_GRACE_MS", 10_000);
-const PROBE_TIMEOUT_MS = 1500;
+const PROBE_TIMEOUT_MS = 300; // localhost /__bili/health answers in ~5ms warm; 1500 was mostly dead time on the startup tail
 // #707/#2187: max age of a starting marker still treated as an in-progress
 // bring-up. A well-behaved starter resolves within SPAWN_BUDGET_MS (a live
 // child may take the whole budget); the slack covers slow disks and client
@@ -4951,10 +4951,10 @@ const OWNER_HEARTBEAT_POST_TIMEOUT_MS = 2_000;
 // #5641: bounded retry budget for a TRANSIENT owner-registration failure on
 // attach. A foreign owner pid has no heartbeat to repair the registration
 // later, so these attempts are its whole chance; worst case ≈ ATTEMPTS × 2s
-// fetch timeout + (ATTEMPTS−1) × backoff ≈ 7s. A 409 refusal is a policy
+// fetch timeout + (ATTEMPTS−1) × backoff ≈ 4s. A 409 refusal is a policy
 // answer, never retried.
-const WATCHER_REG_ATTEMPTS = 3;
-const WATCHER_REG_RETRY_BACKOFF_MS = 500;
+const WATCHER_REG_ATTEMPTS = 2;
+const WATCHER_REG_RETRY_BACKOFF_MS = 100;
 
 export async function requestInstanceShutdown(origin: string, timeoutMs: number = SHUTDOWN_REQUEST_TIMEOUT_MS): Promise<boolean> {
     try {

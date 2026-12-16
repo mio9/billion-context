@@ -1250,7 +1250,10 @@ export function noteRoutedOrigin(state: NativeInterceptState, url: string): void
     state.onRoutedOriginObserved?.(origin);
 }
 
-const EVIDENCE_GRACE_DEFAULT_MS = 5000;
+// 5000→1500: the cap only binds lanes that route NO first request (a routed
+// origin ends the loop at its 100ms granularity anyway, and a late first
+// request still rebinds through state.onRoutedOriginObserved).
+const EVIDENCE_GRACE_DEFAULT_MS = 1500;
 const EVIDENCE_GRACE_POLL_MS = 100;
 
 /** Wait up to the evidence-grace window for the first routed model request to
