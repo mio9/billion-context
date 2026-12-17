@@ -308,6 +308,12 @@ export async function probeIncrementalTurns(proxyBase: string, fetchImpl: typeof
  *  savings). Content may be a string or a block array, both fine. */
 export function wireMessagesLookAnthropic(messages: unknown): messages is IncrementalWireMessage[] {
     if (!Array.isArray(messages) || messages.length === 0) return false;
+    // #8454/#8385: a leading sysdev element is an openai-family marker — pi's
+    // openai-completions converter pushes the system prompt into messages[] as
+    // {role:"system"}, while the anthropic API hoists it to top-level `system`
+    // and never carries it inside messages[].
+    const lead = messages[0] as { role?: unknown };
+    if (lead && (lead.role === "system" || lead.role === "developer")) return false;
     for (const m of messages) {
         if (m === null || typeof m !== "object") return false;
         const msg = m as { role?: unknown; content?: unknown; tool_calls?: unknown; tool_call_id?: unknown };
