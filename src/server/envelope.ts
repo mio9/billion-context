@@ -8,11 +8,10 @@
  * have shipped in `messages` (string content / parts arrays / tool_calls /
  * tool_call_id / reasoning_content), each carrying its client-stable
  * ELEMENT id. The id granularity is the wire element, not the core row —
- * the kernel splits an element into N core rows and the stage-0 pin
- * algebra derives the sibling `#pN` ids (applyWireMsgIdPin / tryEgressPin —
- * the same scheme the legacy pinned lanes already use, so the server stores
- * what openaiToCore canonicalizes and the client bytes never enter the
- * ledger; the row bytes are server-owned and byte-stable across turns).
+ * the kernel splits an element into N core rows. #8804 removed the stage-0
+ * pin algebra that derived the sibling `#pN` ids: row identity is the
+ * server-issued rid and the entry ids ride as optional metadata; the row
+ * bytes are server-owned and byte-stable across turns.
  *
  * The server is the ALIGNS-AND-AUTHORIZES side: on a minimal body the
  * conversation is spliced into the wire (create = the entries themselves;
@@ -30,16 +29,15 @@
  *            (recovery = a new sid), never silently re-converged. No seq;
  *            on the first message the ledger converges to the client ids
  *            (legacy rows retire by diff).
- *   append — anchorId + entries = ONLY the elements since the last ack.
- *            The anchor is the id of the last-acked element — an id,
- *            NOT a re-sent element: the server already owns those rows in
- *            the egress ledger, so re-shipping their bytes every turn
- *            would be pure waste (owner ruling 2026-11-30). The server
- *            looks the anchor id up in the ledger to establish the
- *            position the new tail continues from (the 2×2 pin's overlap
- *            contract — a pure-new list carries no proof of the prefix and
- *            would not pin). Anchor not in the LIVE ledger (never
- *            recorded, or retired by a fold) → 400 `envelope_reanchor`.
+ *   append — anchorRid + entries = ONLY the elements since the last ack.
+ *            The anchor is the SERVER-ISSUED message number (rid) of the
+ *            last-acked element — an id, NOT a re-sent element: the server
+ *            already owns those rows in the egress ledger, so re-shipping
+ *            their bytes every turn would be pure waste (owner ruling
+ *            2026-11-30). The server looks the anchor rid up in the ledger
+ *            to establish the position the new tail continues from. Anchor
+ *            not in the LIVE ledger (never recorded, or retired by a fold)
+ *            → 400 `envelope_reanchor`.
  *            If the WHOLE append is a replay (every entry id already in
  *            the ledger — lost ack / retry) it is the same 400. A
  *            diverged session has no create-recovery anymore (2026-12-15
@@ -55,9 +53,10 @@
  *      client's state machine, which then runs the legacy full-resend
  *      lane — an explicit one-way degrade, never a silent h_.)
  *   Ruling 7439-5: the envelope rides the SAME authority seam as the
- *      pinned 2x2 lanes (egressPlane gate + stage-0 pin + op-log record).
- *      It is a transport, not a third identity system — the ledger stores
- *      the client ids exactly as the pinned lanes do today.
+ *      egress plane (egressPlane gate + op-log record). It is a transport,
+ *      not a third identity system — #8804 removed the stage-0 pin: the
+ *      ledger's identity is the server-issued rid, entry ids ride as
+ *      optional metadata.
  *
  * GATE: egressPlane AND the `pluginEnvelope` rollout (default 0 — the
  * envelope only exists once the egress plane is on; a gate-off server
@@ -67,7 +66,7 @@
 
 import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, validateRunIds, wirePinGroups } from "../msgid-pin.js";
+import { runsOfIds, validateMsgIds, validateRunIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
@@ -95,19 +94,11 @@ interface EnvelopeEntry {
 
 export interface Envelope {
     cmd: EnvelopeCmd;
-    /** append only: the id of the last-acked element — the server looks it
-     *  up in its own ledger (id, not bytes: the anchor rows are never
-     *  re-sent). Missing from the live ledger → 400 envelope_reanchor.
-     *  Kept for the stage-0 pin handoff (incremental pin is msgid-anchored)
-     *  and for a not-yet-upgraded client; the RECONCILIATION anchor is
-     *  `anchorRid` (#8716), which every client can echo from the ack. */
-    anchorId?: string;
-    /** append only (preferred anchor, #8716): the SERVER-ISSUED message
-     *  number (rid) of the last-acked element, echoed from the ack's first
-     *  field. The ledger reconciliation (anchor check + prefix rebuild)
-     *  resolves THIS — universal, because rid is server-dispatched and a
-     *  client with no msgid of its own can still anchor. Takes precedence
-     *  over `anchorId` when present. */
+    /** append only: the SERVER-ISSUED message number (rid) of the
+     *  last-acked element, echoed from the ack's first field (#8716). The
+     *  ledger reconciliation (anchor check + prefix rebuild) resolves
+     *  THIS — universal, because rid is server-dispatched and a client
+     *  with no msgid of its own can still anchor. */
     anchorRid?: number;
     /** The client's echoed base (owner ruling 2026-12-16 m02371): the base
      *  (last-acked rid) the client saved from a previous response. The server
@@ -254,16 +245,14 @@ export function parseEnvelope(raw: unknown, sessionId: string): ResolvedEnvelope
     // acked prefix, records nothing, re-acks). `create` must still carry the branch.
     if (entries.length === 0 && (o.cmd === "create" || o.cmd === "base")) reject(sessionId, "envelope_malformed", `${String(o.cmd)} entries must not be empty`);
     if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
-    // append carries the anchor (#8716): preferred `anchorRid` — the
-    // SERVER-ISSUED message number of the last-acked element, echoed from the
-    // ack (universal: works for a client that has no msgid of its own). The
-    // legacy `anchorId` (client msgid) is still accepted (stage-0 pin handoff,
-    // not-yet-upgraded client). The rows' bytes stay in the server's ledger
-    // (owner ruling 2026-11-30: never re-send them).
+    // append carries the anchor (#8716): `anchorRid` — the SERVER-ISSUED
+    // message number of the last-acked element, echoed from the ack
+    // (universal: works for a client that has no msgid of its own). The
+    // rows' bytes stay in the server's ledger (owner ruling 2026-11-30:
+    // never re-send them).
     if (o.cmd === "append") {
         const hasRid = typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0;
-        const hasId = typeof o.anchorId === "string" && o.anchorId.length > 0;
-        if (!hasRid && !hasId) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number) or a non-empty anchorId");
+        if (!hasRid) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number)");
     }
     const ids: string[] = [];
     const kept: EnvelopeEntry[] = [];
@@ -287,7 +276,6 @@ export function parseEnvelope(raw: unknown, sessionId: string): ResolvedEnvelope
     return resolveBaseEnvelope(
         {
             cmd: o.cmd,
-            anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
             anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
             base: typeof o.base === "number" && Number.isInteger(o.base) && o.base >= 0 ? o.base : undefined,
             ids,
@@ -414,7 +402,7 @@ export function checkCreateNotFirst(env: Envelope, sessionId: string): void {
  *  stays visibly stuck rather than silently re-seeding. A corrupt/missing
  *  store is the same fault — never guess a position. */
 export function checkAppendAnchor(env: Envelope, sessionId: string): void {
-    if (env.cmd !== "append" || (env.anchorRid === undefined && env.anchorId === undefined)) return;
+    if (env.cmd !== "append" || env.anchorRid === undefined) return;
     const st = getStore()?.egressOpLogStore();
     if (!st) reject(sessionId, "envelope_reanchor", "no egress store — the envelope needs the egress plane");
     let view: readonly { msgid: string; rid?: number }[];
@@ -424,13 +412,10 @@ export function checkAppendAnchor(env: Envelope, sessionId: string): void {
         reject(sessionId, "envelope_reanchor", "ledger unreadable — re-anchor");
         return;
     }
-    // #8716: the rid anchor (echoed from the ack) is authoritative; the legacy
-    // msgid anchor is the fallback for a not-yet-upgraded client.
-    const resolved = env.anchorRid !== undefined
-        ? resolveAnchorIndexByRid(st, sessionId, view, env.anchorRid)
-        : resolveAnchorIndex(st, sessionId, view, env.anchorId!);
+    // #8716: the rid anchor (echoed from the ack) is the anchor.
+    const resolved = resolveAnchorIndexByRid(st, sessionId, view, env.anchorRid);
     if (resolved < 0) {
-        const anchorDesc = env.anchorRid !== undefined ? `rid ${env.anchorRid}` : `id ${env.anchorId}`;
+        const anchorDesc = `rid ${env.anchorRid}`;
         loggerLog("warn", `[envelope][${sessionId}] anchor ${anchorDesc} not in the live ledger (${view.length} rows) — 400, the session is spent (create is fenced)`);
         reject(sessionId, "envelope_reanchor", `anchor not in the live ledger`);
     }
@@ -559,29 +544,41 @@ export function checkBaseMatches(env: Envelope, sessionId: string): void {
  *       falls back to the live ledger walk — currentBaseRid, the same
  *       definition buildAck acks with. No base at all on a non-empty ledger
  *       → never guess → 400.
- *    3. the base rid anchors an element prefix of the append-only flow
- *       (egressFlowElementsUpToRid — head rows up to the anchor row's
+ *    3. the base rid anchors a ROW of the append-only flow
+ *       (egressFlowRowsUpToRid — every 'req' row up to the anchor row's
  *       op_seq, fold CARRIER rows excluded by GLOB: the flow never
  *       physically deletes, so retired elements stay in the prefix — they
  *       are positional members of the client's raw (unfolded) branch — but
- *       the server-minted carrier would desync the positional scan; review
- *       #8753 F1).
- *       The client's branch MUST start with exactly that prefix: same
- *       length, and every recorded element id equal (a recorded "" id is
- *       the idless/orphan/h_-degraded slot — it matches ANY client id,
- *       because those slots carry no client-observable identity to compare;
- *       every non-empty recorded id must match the client's entry id
- *       exactly — ids are client-stable, so a mismatch IS divergence).
+ *       the server-minted carrier would desync the alignment; review
+ *       #8753 F1). The rows group into ELEMENTS: a head row (partNum null)
+ *       opens one, its #p part rows append to it — a fan-out element is a
+ *       head + its parts, exactly what one host message records.
+ *       #8796: the client's branch aligns to those elements through RUNS of
+ *       equal ids (runsOfIds): one host message fanned out into N wire items
+ *       sharing the step's id (#8732 responses encoding) is ONE run = ONE
+ *       element — the old positional scan compared the run's second item
+ *       against the next element and 400'd ("diverges at element 2"), the
+ *       gate's restart-kills-the-session failure. Each element consumes
+ *       min(runLen, rowCount) entries: a run longer than its rows on the
+ *       LAST element is the extension form (items that arrived after the
+ *       element was recorded ride the tail); a single entry spanning an
+ *       element (the multi-block split: 1 entry -> M rows) consumes exactly
+ *       that entry. A recorded "" msgid is the idless/orphan/h_-degraded
+ *       slot — it matches ANY run id, because those slots carry no
+ *       client-observable identity to compare (§14: msgid OPTIONAL).
  *    4. rewrite to a plain append over the remainder (anchorRid = base rid,
- *       ids/entries sliced past the prefix). The downstream append path —
- *       anchor resolution, replay fence, pin handoff, record, ack — is
- *       untouched. The rewrite carries NO base field: the echo check
- *       correctly skips (the client never had a base to echo).
- *  Never guesses (P1): unreadable ledger, unknown base rid, a branch shorter
- *  than — or diverging from — the recorded prefix → 400
- *  envelope_base_mismatch; the session is spent, mint a new sid. A compacted
- *  or forked branch fails the prefix scan the same way: divergence is
- *  surfaced, never silently re-converged.
+ *       ids/entries sliced past the cut — entry-granular, exactly what the
+ *       client's own shape() would have sent had it held the ack). The
+ *       downstream append path — anchor resolution, replay fence, pin
+ *       handoff, record, ack — is untouched. The rewrite carries NO base
+ *       field: the echo check correctly skips (the client never had a base
+ *       to echo).
+ *  Never guesses (P1): unreadable ledger, unknown base rid, fewer runs than
+ *  recorded elements, a run id ≠ its element's recorded msgid, items dropped
+ *  inside an element, or a middle element running long (the branch skipped
+ *  items the ledger moved past) → 400 envelope_base_mismatch; the session is
+ *  spent, mint a new sid. A compacted or forked branch fails the alignment
+ *  the same way: divergence is surfaced, never silently re-converged.
  *  Re-prepare safety (#8452 re-injects the ORIGINAL x_bili_env): the first
  *  prepare's record advanced the stored base to the branch end, so the second
  *  normalization resolves prefix = the WHOLE branch → an empty-tail append →
@@ -598,7 +595,7 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
         // Empty ledger: nothing was ever recorded — the "base" handshake IS
         // the session's create (first contact). Rewrite so the create fence
         // and the record path see a plain create.
-        return { cmd: "create", anchorId: undefined, anchorRid: undefined, base: undefined, ids: env.ids, entries: env.entries };
+        return { cmd: "create", anchorRid: undefined, base: undefined, ids: env.ids, entries: env.entries };
     }
     // Stored base first (single source of truth, #8753 ①); the live walk is
     // the deploy-transition path for sessions acked before the column
@@ -607,39 +604,72 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     if (baseRid <= 0) reject(sessionId, "envelope_base_mismatch", "no resolvable base — the ledger has rows but no acked element carries a rid");
     // Same guard-as-neighbors discipline: an unreadable/absent store here is a
     // base_mismatch 400, never a raw TypeError 500 (review #8753 finding 2).
-    let prefix: string[] | null;
+    let prefixRows: { msgid: string; partNum: number | null }[] | null;
     try {
-        prefix = st.egressFlowElementsUpToRid(sessionId, baseRid);
+        prefixRows = st.egressFlowRowsUpToRid(sessionId, baseRid);
     } catch {
         reject(sessionId, "envelope_base_mismatch", `the recorded prefix up to base rid ${baseRid} could not be read`);
     }
-    if (prefix === null) reject(sessionId, "envelope_base_mismatch", `base rid ${baseRid} was never recorded in the flow`);
-    if (env.entries.length < prefix.length) {
-        reject(sessionId, "envelope_base_mismatch", `branch has ${env.entries.length} entries but the recorded prefix has ${prefix.length} — the client restarted or forked this session`);
+    if (prefixRows === null) reject(sessionId, "envelope_base_mismatch", `base rid ${baseRid} was never recorded in the flow`);
+    // Group the recorded rows into elements: a head row (partNum null) opens
+    // one; part rows append to the element they belong to. An orphan part row
+    // (no head before it in the prefix) defensively opens its own.
+    const elements: { msgid: string; rows: number }[] = [];
+    for (const row of prefixRows) {
+        if (row.partNum === null) elements.push({ msgid: row.msgid, rows: 1 });
+        else if (elements.length > 0) elements[elements.length - 1]!.rows += 1;
+        else elements.push({ msgid: row.msgid, rows: 1 });
     }
-    for (let i = 0; i < prefix.length; i++) {
-        const recorded = prefix[i]!;
-        const client = env.entries[i]!.id;
-        if (recorded !== "" && recorded !== client) {
-            reject(sessionId, "envelope_base_mismatch", `branch diverges from the recorded prefix at element ${i} (client ${JSON.stringify(client)} vs server ${JSON.stringify(recorded)}) — the session was restarted, forked, or compacted; mint a new sid`);
+    // The anchor-row lookup carries no direction filter (store.ts
+    // egressFlowRowsUpToRid), so a rid on a 'res' capture row still resolves
+    // to the REQ rows BEFORE it — the prefix groups exactly as it does for a
+    // req anchor. elements.length can only be 0 when the anchor rid has no
+    // req rows before it at all; that defensive case keeps the whole branch
+    // as the tail, anchored on "".
+    const runs = runsOfIds(env.ids);
+    if (elements.length > 0 && runs.length < elements.length) {
+        reject(sessionId, "envelope_base_mismatch", `branch has ${runs.length} id-runs but the recorded prefix has ${elements.length} elements — the client restarted or forked this session`);
+    }
+    let cut = 0;
+    for (let i = 0; i < elements.length; i++) {
+        const el = elements[i]!;
+        const run = runs[i]!;
+        // Recorded "" is the idless/degraded slot: it wildcards any run id
+        // (§14 msgid OPTIONAL — the client never guesses an id it lacks).
+        if (el.msgid !== "" && run.id !== el.msgid) {
+            reject(sessionId, "envelope_base_mismatch", `branch diverges from the recorded prefix at element ${i} (client ${JSON.stringify(run.id)} vs server ${JSON.stringify(el.msgid)}) — the session was restarted, forked, or compacted; mint a new sid`);
+        }
+        const runLen = run.to - run.from + 1;
+        if (runLen > el.rows) {
+            // More entries than recorded rows. On the LAST element this is the
+            // extension form (#8732: items arrived after the element was
+            // recorded — they ride the tail under the anchor's id). In the
+            // MIDDLE it means the branch skipped items the ledger has already
+            // moved past: surface it, never silently re-converge.
+            if (i < elements.length - 1) {
+                reject(sessionId, "envelope_base_mismatch", `element ${i} carries ${runLen} entries but only ${el.rows} were recorded and the branch continues — items were dropped or the branch was tampered with`);
+            }
+            cut = run.from + el.rows;
+        } else if (runLen < el.rows) {
+            // Fewer entries than recorded rows. A single entry spanning the
+            // element (the multi-block split: 1 entry -> M rows, every lane)
+            // is legitimate and consumes exactly that entry. A longer run
+            // missing rows means the client dropped items mid-element.
+            if (runLen > 1) {
+                reject(sessionId, "envelope_base_mismatch", `element ${i} carries ${runLen} entries but ${el.rows} were recorded — items were dropped inside the element`);
+            }
+            cut = run.from + 1;
+        } else {
+            cut = run.to + 1;
         }
     }
-    const last = prefix.length > 0 ? prefix[prefix.length - 1]! : "";
-    // Keep "" as the anchor id (do NOT collapse it to undefined): the
-    // client's own append channel ships anchorId="" for an idless anchor
-    // (shape()'s `?? ""`), and every consumer (stage0 valid(), the
-    // anthropic pin path) skips "" — collapsing here would make the
-    // handshake channel's `[env.anchorId!, ...]` lie through the non-null
-    // assertion instead (review NIT-1).
-    const anchorId = last;
-    loggerLog("info", `[envelope][${sessionId}] base handshake resolved: base rid ${baseRid}, prefix ${prefix.length}, tail ${env.entries.length - prefix.length}`);
+    loggerLog("info", `[envelope][${sessionId}] base handshake resolved: base rid ${baseRid}, prefix elements ${elements.length}, recorded rows ${prefixRows.length}, cut ${cut}, tail ${env.entries.length - cut}`);
     return {
         cmd: "append",
-        anchorId,
         anchorRid: baseRid,
         base: undefined,
-        ids: env.ids.slice(prefix.length),
-        entries: env.entries.slice(prefix.length),
+        ids: env.ids.slice(cut),
+        entries: env.entries.slice(cut),
     };
 }
 
@@ -795,8 +825,7 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
     if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
     if (o.cmd === "append") {
         const hasRid = typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0;
-        const hasId = typeof o.anchorId === "string" && o.anchorId.length > 0;
-        if (!hasRid && !hasId) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number) or a non-empty anchorId");
+        if (!hasRid) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number)");
     }
     const ids: string[] = [];
     const kept: EnvelopeEntry[] = [];
@@ -824,7 +853,6 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
     return resolveBaseEnvelope(
         {
             cmd: o.cmd,
-            anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
             anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
             base: typeof o.base === "number" && Number.isInteger(o.base) && o.base >= 0 ? o.base : undefined,
             ids,
@@ -866,16 +894,13 @@ export function stripEnvelopeField(parsed: Record<string, unknown>, sessionId: s
  *  byte-exact → 400 envelope_reanchor — with create now fenced on a
  *  non-empty ledger this is terminal (the session is spent; a new sid is
  *  needed), not the old "one create re-sends the branch" recovery. */
-export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined, anchorId: string | undefined): { prefix: BiliMessage[]; prefixEls: number } {
+export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined): { prefix: BiliMessage[] } {
     const st = getStore()?.egressOpLogStore();
     const view = st?.egressStateView(sessionId);
     let anchorLast = -1;
-    if (view !== undefined) {
-        // #8716: the rid anchor (echoed from the ack) is authoritative; the
-        // legacy msgid anchor is the fallback for a not-yet-upgraded client.
-        anchorLast = anchorRid !== undefined
-            ? resolveAnchorIndexByRid(st, sessionId, view, anchorRid)
-            : resolveAnchorIndex(st, sessionId, view, anchorId!);
+    if (view !== undefined && anchorRid !== undefined) {
+        // #8716: the rid anchor (echoed from the ack) is the anchor.
+        anchorLast = resolveAnchorIndexByRid(st, sessionId, view, anchorRid);
     }
     if (view === undefined || anchorLast < 0) {
         reject(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — the session's envelope is spent (create is fenced on a non-empty ledger); a new sid is needed");
@@ -899,8 +924,7 @@ export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undef
         }
         prefix = restampedPrefix;
     }
-    const pg = wirePinGroups(prefix);
-    return { prefix, prefixEls: pg !== null ? pg.size : prefix.length };
+    return { prefix };
 }
 
 /** Re-stamp a tail's wireIndex CONTIGUOUSLY starting at `base`, per ELEMENT
@@ -915,44 +939,6 @@ export function restampTailCores(tail: BiliMessage[], base: number): BiliMessage
         m.wireIndex = restamped.get(wi);
     }
     return tail;
-}
-
-/** Element-granular count of a core view (the openai check's rule:
- *  wirePinGroups when the view has split elements, raw length otherwise). */
-function envelopeElementCount(msgs: readonly BiliMessage[]): number {
-    const g = wirePinGroups(msgs as BiliMessage[]);
-    return g !== null ? g.size : msgs.length;
-}
-
-/** Count checks + the stage-0 pin handoff for the runStage0 lanes (openai /
- *  responses): create → full list; append → [anchor, ...tail].
- *  prefixEls defined = minimal-body append (the tail count must match
- *  EXACTLY — a mismatch is the branch/ledger structural divergence → 400
- *  reanchor; with create fenced on a non-empty ledger this is terminal,
- *  the session is spent). prefixEls undefined =
- *  full-body append (compat client, tail-ids align by id → ceiling). */
-export function envelopePinHandoff(
-    env: Envelope,
-    msgs: readonly BiliMessage[],
-    sessionId: string,
-    prefixEls?: number,
-): { incomingMsgIds?: string[]; incomingTailIds?: string[] } {
-    const elCount = envelopeElementCount(msgs);
-    if (env.cmd === "create") {
-        if (env.ids.length !== elCount) {
-            reject(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${elCount} wire element(s) — an entry produced no cores`);
-        }
-        return { incomingMsgIds: env.ids };
-    }
-    if (prefixEls !== undefined) {
-        const tailEls = elCount - prefixEls;
-        if (env.ids.length !== tailEls) {
-            reject(sessionId, "envelope_reanchor", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — branch/ledger element structure diverged; the session's envelope is spent (create is fenced on a non-empty ledger), a new sid is needed`);
-        }
-    } else if (env.ids.length > elCount) {
-        reject(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
-    }
-    return { incomingTailIds: [env.anchorId!, ...env.ids] };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

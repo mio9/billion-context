@@ -143,17 +143,33 @@ sessions ship ONLY our fields — no vendor `messages`):
   brand-new attach; the client never needs to know whether it restarted).
   The server resolves the continuation point IN THE SAME REQUEST (no second
   round-trip): an EMPTY ledger → it IS the session's create (recorded,
-  acked); a non-empty ledger → the branch must start with the recorded
-  prefix up to the server-stored base (element ids compared positionally —
-  a recorded `""` slot matches any client id; divergence or a branch shorter
-  than the prefix → `400 envelope_base_mismatch`, the session is spent) and
-  the remainder past the prefix is appended (an all-recorded branch resolves
-  to an empty-tail append — the idempotent retry path when the client never
-  saw its ack). The prefix is the RAW element history: fold-retired elements
-  STAY (the client's branch never folds, so those slots still hold their
-  positions) and the fold's `acp_summary_*` carrier is EXCLUDED (server-
-  minted — a client can never hold that id), so the scan is fold-safe by
-  construction (review F1; pinned by tests/issue8753-fold-handshake.test.ts).
+  acked); a non-empty ledger → the branch is aligned against the recorded
+  prefix up to the server-stored base by RID-ANCHORED RUN ALIGNMENT (#8796,
+  superseding the old per-entry positional msgid scan): the recorded prefix
+  is grouped into ELEMENTS (head rows; part rows fold into their element),
+  the client branch is split into RUNS of equal element ids (`runsOfIds`),
+  and runs align to elements one-for-one — each run consumes
+  `min(run length, element row count)` entries, so an id run SHORTER than
+  its element with a single entry rides the multi-block split (1 entry → M
+  rows, every lane's contract), while a run LONGER than its element rides
+  into the tail ONLY on the LAST element — a late-arriving tail item (a
+  tool output that lands after its call ack, the #8732 extension form);
+  the same over-length on a MIDDLE element is a 400. A recorded `""`
+  element matches any client id (wildcard). The `400
+  envelope_base_mismatch` fences (session spent): run ids diverge from a
+  recorded non-`""` element; FEWER runs than elements (a branch shorter
+  than the prefix — the client restarted or forked); a run shorter than
+  its element with more than one entry (dropped items inside the element);
+  a MIDDLE element whose run is longer than its recorded rows (items
+  dropped or the branch tampered with). The remainder past the
+  cut is appended (an all-recorded branch resolves to an empty-tail append
+  — the idempotent retry path when the client never saw its ack). The
+  prefix is the RAW element history: fold-retired elements STAY (the
+  client's branch never folds, so those slots still hold their positions)
+  and the fold's `acp_summary_*` carrier is EXCLUDED (server-minted — a
+  client can never hold that id), so the alignment is fold-safe by
+  construction (review F1; pinned by tests/issue8753-fold-handshake.test.ts
+  and tests/issue8796-base-handshake-granularity.test.ts).
 - `create`: `entries` = the full branch, in wire order. The server records
   it in the egress ledger (one element id per wire element; split elements
   get server-derived `#pN` core rows under the same element id). `create` is
@@ -197,7 +213,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
+| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718). Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
